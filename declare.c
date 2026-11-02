@@ -1373,6 +1373,11 @@ luaA_client_geometry_is_solved(lua_State *L)
 static void
 clients_settle(Monitor *m, struct declare_band *band)
 {
+    /* A transitioned box is paint, not a layout answer: writing it into
+     * the geometry a floating client declares from feeds the slide's
+     * target with its own position, standing it still mid-slide. The
+     * first idle frame publishes the settled box instead. */
+    if (clay_transitions_active()) return;
     for (size_t i = 0; i < band->records_len; i++) {
         const struct declare_record *r = &band->records[i];
         if (!r->client_readback) continue;
@@ -2889,6 +2894,8 @@ bars_settle(Monitor *m)
 {
 	size_t len = bars_len;
 
+	/* As in clients_settle: a transitioned box is not a layout answer. */
+	if (clay_transitions_active()) return;
 	bars_len = 0;
 	for (size_t i = 0; i < len; i++) {
 		drawin_t *d = bars[i].d;
@@ -2944,6 +2951,8 @@ nodes_settle(Monitor *m, struct declare_band *band)
 static void
 popups_settle(Monitor *m)
 {
+	/* As in clients_settle: a transitioned box is not a layout answer. */
+	if (clay_transitions_active()) return;
 	struct node *child, *next;
 	wl_list_for_each_safe(child, next, &active_screen->screen->node->children, link) {
 		if (child->owner_kind != DECLARE_KIND_DRAWIN) continue;
