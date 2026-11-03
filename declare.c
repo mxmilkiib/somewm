@@ -3916,6 +3916,17 @@ declare_widget_hits(const struct widget_host *host, double x, double y, int *out
 	bool captured = false;
 	widget_hits_walk(d, 0, root_id, ids, out, &n, cap, &captured,
 		band->render, host->x + x, host->y + y, false);
+#ifdef SOMEWM_RENDER_VERIFY
+	/* A capturing widget float stops Clay before the host root. It still
+	 * belongs to the scene's drawable; otherwise the query must reach the
+	 * root to agree with the scene hit. */
+	if (!pointer_over(ids, root_id) && !captured) {
+		wlr_log(WLR_ERROR, "scene==clay: the scene hit drawable %dx%d+%d+%d "
+			"at %g,%g but Clay's query does not reach its root",
+			host->w, host->h, host->x + m->m.x, host->y + m->m.y, x, y);
+		if (verify_aborts()) abort();
+	}
+#endif
 	Clay_SetCurrentContext(previous);
 	return n;
 }
