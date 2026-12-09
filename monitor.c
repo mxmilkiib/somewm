@@ -79,6 +79,13 @@ cleanupmon(struct wl_listener *listener, void *data)
 	wlr_log(WLR_ERROR, "[HOTPLUG] cleanupmon: %s remaining_mons=%d",
 		m->wlr_output->name, wl_list_length(&mons) - 1);
 
+	/* Block updatemons() for the whole teardown. The Lua removal work below
+	 * can reach updatemons() (output setters call it directly, and any output
+	 * commit gets there via layout::change), and it has no guard for a monitor
+	 * mid-teardown. The pending replay at the end runs it once, after `m` is
+	 * gone. */
+	in_updatemons = 1;
+
 	/* Find and remove screen BEFORE destroying monitor data (AwesomeWM pattern)
 	 * This emits instance-level "removed" signal and relocates clients.
 	 * Also emit viewports and primary_changed signals as needed. */
@@ -132,21 +139,16 @@ cleanupmon(struct wl_listener *listener, void *data)
 	if (m->lock_surface)
 		destroylocksurface(&m->destroy_lock_surface, NULL);
 	m->wlr_output->data = NULL;
-	/* Block updatemons() during output cleanup. wlr_output_layout_remove
-	 * emits layout::change which triggers updatemons(). If updatemons runs,
-	 * it does arrange/focus work that can indirectly add commit listeners
-	 * (e.g. presentation_time, gamma) to the output being destroyed, causing
-	 * wlr_output_finish() assertion failure. */
-	in_updatemons = 1;
 	window_surface_sweep(m, true);
 	wlr_damage_ring_finish(&m->damage);
 	wlr_output_layout_remove(output_layout, m->wlr_output);
-	in_updatemons = 0;
 
 	closemon(m);
 	monitor_make_current();
 	declare_output_destroy(m->declare);
 	free(m);
+
+	in_updatemons = 0;
 
 	if (updatemons_pending) {
 		updatemons_pending = 0;
