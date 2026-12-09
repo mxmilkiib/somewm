@@ -383,7 +383,6 @@ ackconfigurenotify(struct wl_listener *listener, void *data)
 		return;
 	client_configure_to_box(c);
 }
-}
 
 /* The popup's toplevel and its output; -1 with no toplevel yet. */
 static int
@@ -789,6 +788,14 @@ destroynotify(struct wl_listener *listener, void *data)
 
 	/* Clean up Wayland-specific listeners (not handled by client_unmanage) */
 	client_remove_all_listeners(c);
+
+	/* A client that never mapped has no surface_node for unmapnotify to tear
+	 * down, yet a screen change may have attached its node. Left until Lua
+	 * GC, the node keeps getting declared against the freed surface. */
+	if (!c->surface_node && c->node) {
+		node_destroy(c->node);
+		c->node = NULL;
+	}
 
 	/* Note: Do NOT free(c) or metadata here - client_unmanage() called luaA_object_unref(),
 	 * Lua GC will call client_wipe() to free metadata and eventually free(c).
