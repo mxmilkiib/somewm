@@ -128,6 +128,11 @@ bool clay_declaration_full(void)
     return c->layoutElements.length >= c->layoutElements.capacity - 1;
 }
 
+void clay_flex_basis(uint8_t axes)
+{
+    Clay__GetOpenLayoutElement()->flexBasis = axes;
+}
+
 bool clay_capacity_failed(void)
 {
     Clay_BooleanWarnings w = Clay_GetCurrentContext()->booleanWarnings;
