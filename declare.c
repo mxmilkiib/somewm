@@ -3570,7 +3570,7 @@ static bool clips_prepare(Monitor *m)
     size_t scrolls = 0;
     foreach(item, globalconf.drawins) {
         drawin_t *d = *item;
-        if (screen_hosted(d->screen, m)) scrolls += d->widgets.scrolls;
+        if (screen_hosted(drawin_effective_screen(d), m)) scrolls += d->widgets.scrolls;
     }
     foreach(item, globalconf.clients) {
         Client *c = *item;
