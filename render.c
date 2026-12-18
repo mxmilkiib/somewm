@@ -182,10 +182,8 @@ struct cursor_anim_state {
 	uint64_t key;
 	uint64_t token;
 	cairo_surface_t **surfaces;
-	struct cairo_buffer **buffers;
 	uint32_t *delays;
 	size_t len, index;
-	int raster_w, raster_h;
 };
 
 struct render_state {
@@ -2228,11 +2226,11 @@ int render_reconcile(struct render_state *rs, Clay_RenderCommandArray commands,
  *
  * A themed xcursor with more than one frame shows them on the event loop:
  * the declare pass builds the set's cairo surfaces once and hands them over
- * with the leaf's command key, and the clock swaps the rnode's raster to the
- * next prebuilt cairo buffer each delay. A step costs one texture upload and
- * a repaint of the cursor box - the upstream alternative, images[0] forever,
- * was chosen precisely because declaring a frame per step keeps an idle
- * output declaring for as long as a busy cursor is up. */
+ * with the leaf's command key, and each delay the clock paints the next
+ * frame into a fresh raster and swaps it onto the rnode. A step costs one
+ * texture upload and a repaint of the cursor box - the upstream alternative,
+ * images[0] forever, was chosen precisely because declaring a frame per
+ * step keeps an idle output declaring for as long as a busy cursor is up. */
 
 static void cursor_anim_clear(struct render_state *rs) {
 	struct cursor_anim_state *a = &rs->cursor_anim;
@@ -2240,57 +2238,40 @@ static void cursor_anim_clear(struct render_state *rs) {
 		wl_event_source_remove(a->timer);
 		a->timer = NULL;
 	}
-	for (size_t i = 0; i < a->len; i++) {
+	for (size_t i = 0; i < a->len; i++)
 		if (a->surfaces && a->surfaces[i])
 			cairo_surface_destroy(a->surfaces[i]);
-		if (a->buffers && a->buffers[i])
-			cairo_buffer_destroy(a->buffers[i]);
-	}
 	free(a->surfaces);
-	free(a->buffers);
 	free(a->delays);
 	*a = (struct cursor_anim_state){0};
 }
 
-/* Raster every frame once, at the node's own raster size, so a swap is a
- * pointer change rather than a paint. Returns false until the node has a
- * raster to size by, or when a frame fails to allocate. */
-static bool cursor_anim_rasters(struct render_state *rs, struct rnode *n) {
-	struct cursor_anim_state *a = &rs->cursor_anim;
+/* Raster one frame at the node's own raster size. rnode_set_raster takes
+ * exclusive ownership of what it is handed and destroys the raster it
+ * replaces, so the clock cannot cache the buffers it swaps between: each
+ * step paints a fresh one and ownership passes to the node with it. A step
+ * still costs one texture upload and a repaint of the cursor box; the paint
+ * of a cursor-sized surface rides along. Returns NULL until the node has a
+ * raster to size by, or when the frame fails to allocate. */
+static struct cairo_buffer *cursor_anim_raster_frame(struct rnode *n,
+		cairo_surface_t *src) {
 	int w = n->raster_width, h = n->raster_height;
-	if (w < 1 || h < 1)
-		return false;
-	if (a->buffers && a->raster_w == w && a->raster_h == h)
-		return true;
-	for (size_t i = 0; i < a->len; i++)
-		if (a->buffers && a->buffers[i]) {
-			cairo_buffer_destroy(a->buffers[i]);
-			a->buffers[i] = NULL;
-		}
-	a->raster_w = w;
-	a->raster_h = h;
-	for (size_t i = 0; i < a->len; i++) {
-		cairo_surface_t *src = a->surfaces[i];
-		int sw = cairo_image_surface_get_width(src);
-		int sh = cairo_image_surface_get_height(src);
-		struct cairo_buffer *cb = sw > 0 && sh > 0
-			? cairo_buffer_create(w, h) : NULL;
-		if (!cb) {
-			for (size_t j = 0; j < i; j++)
-				cairo_buffer_destroy(a->buffers[j]);
-			free(a->buffers);
-			a->buffers = NULL;
-			return false;
-		}
-		cairo_t *cr = cairo_create(cb->surface);
-		cairo_scale(cr, (double)w / sw, (double)h / sh);
-		cairo_set_source_surface(cr, src, 0, 0);
-		cairo_paint(cr);
-		cairo_destroy(cr);
-		cairo_surface_flush(cb->surface);
-		a->buffers[i] = cb;
-	}
-	return true;
+	if (w < 1 || h < 1 || !src)
+		return NULL;
+	int sw = cairo_image_surface_get_width(src);
+	int sh = cairo_image_surface_get_height(src);
+	if (sw < 1 || sh < 1)
+		return NULL;
+	struct cairo_buffer *cb = cairo_buffer_create(w, h);
+	if (!cb)
+		return NULL;
+	cairo_t *cr = cairo_create(cb->surface);
+	cairo_scale(cr, (double)w / sw, (double)h / sh);
+	cairo_set_source_surface(cr, src, 0, 0);
+	cairo_paint(cr);
+	cairo_destroy(cr);
+	cairo_surface_flush(cb->surface);
+	return cb;
 }
 
 static int cursor_anim_tick(void *data) {
@@ -2304,9 +2285,11 @@ static int cursor_anim_tick(void *data) {
 		return 0;
 	}
 	struct rnode *n = &rs->nodes[idx];
-	if (cursor_anim_rasters(rs, n)) {
-		a->index = (a->index + 1) % a->len;
-		rnode_set_raster(rs, n, a->buffers[a->index]);
+	size_t next = (a->index + 1) % a->len;
+	struct cairo_buffer *cb = cursor_anim_raster_frame(n, a->surfaces[next]);
+	if (cb) {
+		a->index = next;
+		rnode_set_raster(rs, n, cb);
 		damage_record(rs, n);
 		wlr_output_schedule_frame(a->out);
 	}
@@ -2328,8 +2311,7 @@ void render_cursor_anim(struct render_state *rs, struct wlr_output *out,
 		return;
 	a->surfaces = calloc(len, sizeof(*a->surfaces));
 	a->delays = malloc(len * sizeof(*a->delays));
-	a->buffers = calloc(len, sizeof(*a->buffers));
-	if (!a->surfaces || !a->delays || !a->buffers) {
+	if (!a->surfaces || !a->delays) {
 		cursor_anim_clear(rs);
 		return;
 	}
