@@ -3853,14 +3853,37 @@ declare_widget_context(const struct widget_host *host)
 	return dout ? dout->band.clay : NULL;
 }
 
-static const struct widget_tree *published_tree(const struct widget_host *host)
+static const struct declared_host *published_host(const struct widget_host *host)
 {
     if (!host->m || !host->m->declare) return NULL;
     struct declare_band *band = &host->m->declare->band;
     for (size_t i = 0; i < band->hosts_len; i++)
         if (band->hosts[i].host.id == host->id && band->hosts[i].host.drawable == host->drawable)
-            return band->hosts[i].view;
+            return &band->hosts[i];
     return NULL;
+}
+
+static const struct widget_tree *published_tree(const struct widget_host *host)
+{
+    const struct declared_host *p = published_host(host);
+    return p ? p->view : NULL;
+}
+
+/* The hits query reads the boxes of the output's last solve, but the host
+ * it is handed is rebuilt from the drawable's current state, which can run
+ * a geometry change ahead of that solve - a drawin mapped or moved by the
+ * same event drain that then asks for its hits. When the drawable's
+ * output-local box or visibility moved on since the solve, Clay's boxes
+ * describe where the drawable was, not where it is, and the query can only
+ * answer wrong. The rest of the committed host - flow, told, fit, clip and
+ * src flags - is frame-side solve input the live copy never carries, so
+ * only the drawable's own geometry says anything about staleness. */
+static bool
+host_solve_stale(const struct widget_host *live, const struct widget_host *solved)
+{
+	return live->x != solved->x || live->y != solved->y
+		|| live->w != solved->w || live->h != solved->h
+		|| live->visible != solved->visible;
 }
 
 static struct render_presentation host_presentation(const struct widget_host *host)
@@ -3882,7 +3905,8 @@ declare_widget_hits(const struct widget_host *host, double x, double y, int *out
 	if (!host->visible || x < 0 || y < 0 || x >= host->w || y >= host->h)
 		return 0;
 
-	struct widget_tree *d = (struct widget_tree *)published_tree(host);
+	const struct declared_host *solved = published_host(host);
+	struct widget_tree *d = solved ? (struct widget_tree *)solved->view : NULL;
 	Monitor *m = host->m;
 	struct declare_output *dout = m ? m->declare : NULL;
 	struct declare_band *band;
@@ -3891,8 +3915,11 @@ declare_widget_hits(const struct widget_host *host, double x, double y, int *out
 	Clay_ElementIdArray ids;
 	int n = 0;
 
+	/* A stale solve cannot agree with the scene hit the caller took, so it
+	 * is not a divergence: answer nothing until a frame catches the host
+	 * up, which keeps the scene==clay check below meaningful. */
 	if (!dout || !d || !d->declared || !(band = dout->band.clay ? &dout->band : NULL)
-			|| !band->context_valid)
+			|| !band->context_valid || host_solve_stale(host, &solved->host))
 		return 0;
 	/* The query answers only a visible host inside its box. It runs against
 	 * the boxes of the output's last solve, in output coordinates, and
@@ -3907,6 +3934,17 @@ declare_widget_hits(const struct widget_host *host, double x, double y, int *out
 	bool captured = false;
 	widget_hits_walk(d, 0, root_id, ids, out, &n, cap, &captured,
 		band->render, host->x + x, host->y + y, false);
+#ifdef SOMEWM_RENDER_VERIFY
+	/* A capturing widget float stops Clay before the host root. It still
+	 * belongs to the scene's drawable; otherwise the query must reach the
+	 * root to agree with the scene hit. */
+	if (!pointer_over(ids, root_id) && !captured) {
+		wlr_log(WLR_ERROR, "scene==clay: the scene hit drawable %dx%d+%d+%d "
+			"at %g,%g but Clay's query does not reach its root",
+			host->w, host->h, host->x + m->m.x, host->y + m->m.y, x, y);
+		if (verify_aborts()) abort();
+	}
+#endif
 	Clay_SetCurrentContext(previous);
 	return n;
 }
@@ -3980,6 +4018,46 @@ solved_signal(lua_State *L, struct widget_tree *tree)
 	struct widget_host host = { .tree = tree };
 	int top = lua_gettop(L) - 1;
 	int n = widget_boxes_read(&host, boxes, ids, scrolled);
+
+	/* An unchanged solve publishes nothing new: the Lua side would walk the
+	 * whole tree writing back the same boxes it already holds. On a busy
+	 * frame (window drag) that walk is the dominant cost for trees that did
+	 * not move, so compare before emitting. */
+	if (n == tree->published_len
+			&& (n == 0 || (memcmp(boxes, tree->published_boxes,
+					n * sizeof(*boxes)) == 0
+				&& memcmp(ids, tree->published_ids,
+					n * sizeof(*ids)) == 0
+				&& memcmp(scrolled, tree->published_scrolled,
+					n * sizeof(*scrolled)) == 0))) {
+		lua_settop(L, top);
+		return;
+	}
+	if (n != tree->published_len) {
+		free(tree->published_boxes);
+		free(tree->published_ids);
+		free(tree->published_scrolled);
+		tree->published_boxes = malloc(n ? n * sizeof(*tree->published_boxes) : 1);
+		tree->published_ids = malloc(n ? n * sizeof(*tree->published_ids) : 1);
+		tree->published_scrolled = malloc(n ? n * sizeof(*tree->published_scrolled) : 1);
+		if (!tree->published_boxes || !tree->published_ids
+				|| !tree->published_scrolled) {
+			free(tree->published_boxes);
+			free(tree->published_ids);
+			free(tree->published_scrolled);
+			tree->published_boxes = NULL;
+			tree->published_ids = NULL;
+			tree->published_scrolled = NULL;
+			tree->published_len = -1;   /* dedupe off on allocation failure */
+		} else {
+			tree->published_len = n;
+		}
+	}
+	if (tree->published_boxes) {
+		memcpy(tree->published_boxes, boxes, n * sizeof(*boxes));
+		memcpy(tree->published_ids, ids, n * sizeof(*ids));
+		memcpy(tree->published_scrolled, scrolled, n * sizeof(*scrolled));
+	}
 
 	lua_createtable(L, n, 0);
 	for (int k = 0; k < n; k++) {
@@ -4480,7 +4558,13 @@ declare_output_frame(struct declare_output *dout, Monitor *m)
     band->exhausted = false;
     band->inspector_refused = false;
     Clay_SetCurrentContext(band->clay);
-    if (band->context_valid) {
+    /* Serializing the previous tree every frame serves only the post-failure
+     * half of `clay tree` and costs a full text walk per frame; opt in with
+     * SOMEWM_CLAY_DUMP when post-failure dumps are being chased. */
+    static int dump_trees = -1;
+    if (dump_trees < 0)
+        dump_trees = getenv("SOMEWM_CLAY_DUMP") != NULL;
+    if (dump_trees && band->context_valid) {
         buffer_t previous_tree = BUFFER_INIT;
         dump_tree(&previous_tree, band);
         free(band->retained_dump);
