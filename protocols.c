@@ -130,9 +130,30 @@ commitlayersurfacenotify(struct wl_listener *listener, void *data)
 	int was_mapped;
 
 	if (l->layer_surface->initial_commit) {
+		struct wlr_layer_surface_v1_state old_state;
+
 		client_set_scale(layer_surface->surface, l->mon->wlr_output->scale);
+		/* Configure before the next frame: clients need a size before
+		 * committing their first buffer. The solver refines it later.
+		 * The scene helper that computed the box is gone; inline the
+		 * width/height it derived from the pending anchor/margin. */
+		old_state = layer_surface->current;
+		layer_surface->current = layer_surface->pending;
+		struct wlr_box bounds = l->mon->m;
+		int32_t width = layer_surface->current.desired_width;
+		int32_t height = layer_surface->current.desired_height;
+		if (width == 0)
+			width = bounds.width
+				- (layer_surface->current.margin.left
+					+ layer_surface->current.margin.right);
+		if (height == 0)
+			height = bounds.height
+				- (layer_surface->current.margin.top
+					+ layer_surface->current.margin.bottom);
+		wlr_layer_surface_v1_configure(layer_surface, width, height);
+		layer_surface->current = old_state;
 		/* Initialized now: the next frame declares the surface and its
-		 * first configure carries the size the tree solved. */
+		 * following configures carry the size the tree solved. */
 		if (l->mon->declare)
 			declare_output_mark_dirty(l->mon->declare);
 		return;
