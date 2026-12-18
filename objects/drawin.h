@@ -109,6 +109,8 @@ drawin_t *drawin_ui_create(lua_State *L, struct screen_t *screen);
 void drawin_ui_release(lua_State *L, drawin_t *d);
 
 bool drawin_widget_host(drawin_t *d, struct widget_host *out);
+/* An attachment drawin's screen is its host's, not its parked position's. */
+struct screen_t *drawin_effective_screen(drawin_t *d);
 /* Rectangular attachment borders are native Clay paint, without a raster. */
 
 /* Metatable name for drawin userdata */

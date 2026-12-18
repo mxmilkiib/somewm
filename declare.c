@@ -1385,6 +1385,9 @@ declare_unmanaged_client(Client *c)
 /* Widget identities resolve to their declared Clay elements. */
 static struct { uint32_t identity, occurrence, host, id; } *attachment_targets;
 static size_t attachment_targets_len, attachment_targets_cap;
+/* High-water mark over every occurrence token ever bound. Tokens are
+ * monotonic, so a larger token than this was never a live placement. */
+static uint32_t attachment_max_occurrence;
 
 static void
 attachment_bind(struct widget_binding binding, uint32_t host, uint32_t id)
@@ -1395,6 +1398,8 @@ attachment_bind(struct widget_binding binding, uint32_t host, uint32_t id)
 		attachment_targets_cap = attachment_targets_cap ? attachment_targets_cap * 2 : 64;
 		p_realloc(&attachment_targets, attachment_targets_cap);
 	}
+	if (binding.occurrence > attachment_max_occurrence)
+		attachment_max_occurrence = binding.occurrence;
 	attachment_targets[attachment_targets_len].identity = binding.identity;
 	attachment_targets[attachment_targets_len].occurrence = binding.occurrence;
 	attachment_targets[attachment_targets_len].host = host;
@@ -1472,7 +1477,7 @@ static uint32_t
 attachment_target(drawin_t *d)
 {
     uint32_t identity = d->attachment.target, occurrence = d->attachment.occurrence;
-    uint32_t id = 0;
+    uint32_t id = 0, fallback = 0;
     if (!occurrence && attachment_is_ambiguous(identity, d->attachment.host)) {
         if (!d->attachment_ambiguous)
             wlr_log(WLR_ERROR, "ambiguous attachment target %"PRIu32
@@ -1482,12 +1487,21 @@ attachment_target(drawin_t *d)
     }
     for (size_t i = 0; i < attachment_targets_len; i++)
         if (attachment_targets[i].identity == identity
-                && (!d->attachment.host || attachment_targets[i].host == d->attachment.host)
-                && (!occurrence || attachment_targets[i].occurrence == occurrence)) {
+                && (!d->attachment.host || attachment_targets[i].host == d->attachment.host)) {
+            if (occurrence && attachment_targets[i].occurrence != occurrence) {
+                /* An out-of-range token can be substituted only by a unique
+                 * live occurrence. A valid retired occurrence stays absent. */
+                if (fallback && fallback != attachment_targets[i].id) fallback = UINT32_MAX;
+                else if (fallback != UINT32_MAX) fallback = attachment_targets[i].id;
+                continue;
+            }
             if (id && id != attachment_targets[i].id) return 0;
             id = attachment_targets[i].id;
         }
-    return id;
+    /* Only a token that never named a live occurrence may fall back; a
+     * captured occurrence that was merely retired must not rebind to a
+     * surviving sibling. */
+    return id ? id : fallback == UINT32_MAX || occurrence <= attachment_max_occurrence ? 0 : fallback;
 }
 
 static Clay_ElementId
@@ -3570,7 +3584,7 @@ static bool clips_prepare(Monitor *m)
     size_t scrolls = 0;
     foreach(item, globalconf.drawins) {
         drawin_t *d = *item;
-        if (screen_hosted(d->screen, m)) scrolls += d->widgets.scrolls;
+        if (screen_hosted(drawin_effective_screen(d), m)) scrolls += d->widgets.scrolls;
     }
     foreach(item, globalconf.clients) {
         Client *c = *item;
