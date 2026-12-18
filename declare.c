@@ -37,6 +37,7 @@
 
 #include "clay.h"
 #include "clay_impl.h"
+#include "cursor_anim.h"
 #include "declare.h"
 #include "event.h"
 #include "objects/drawable.h"
@@ -82,6 +83,21 @@ struct scrollbar_record {
 
 struct exit_owner { uint64_t handle; int ref; };
 
+/* A departing client's pixels for the length of its slide: the surface leaf
+ * is a floating child of the client element, so Clay drops it when the frame
+ * exits instead of cloning it. The ghost is a root-attached leaf at the
+ * surface's last box, stepped off screen in the slide's direction until its
+ * duration is up; its custom command borrows the client's scene tree, which
+ * nobody else claims once the client is gone. */
+struct pan_ghost {
+	uint64_t handle;
+	int16_t z;
+	int x0, y0, x1, y1, w, h;
+	int64_t start_us, dur_us;
+};
+
+static int64_t now_us(void);
+
 struct declare_band {
     bool exhausted, context_valid, inspector_refused;
     bool inspector_solving, inspector_collision_logged;
@@ -98,6 +114,8 @@ struct declare_band {
     size_t entrances_len, entrances_cap;
     struct exit_owner *exit_owners;
     size_t exit_owners_len, exit_owners_cap;
+    struct pan_ghost *pan_ghosts;
+    size_t pan_ghosts_len, pan_ghosts_cap;
     uint64_t *command_handles;
     size_t command_handles_len;
     uint64_t x11_order; /* hash of the X11 window ids last sent as the X stack */
@@ -128,6 +146,9 @@ struct declare_band {
 	 * settled state on the frame after, which is where the next one
 	 * starts from (third_party/clay.h:5068-5073). */
 	bool transitioning;
+	/* Sign of the tag switch's index delta, set by declare_tag_pan: a
+	 * backward switch mirrors the slide in client tag exits. */
+	int tag_pan;
 	int64_t declare_us, solve_us, reconcile_us;
 	/* Desktop declarations in order, with parent, sizing and source words.
 	 * Widget roots retain their widget_tree for the dump to walk.
@@ -213,6 +234,11 @@ struct declare_output {
 	const struct wlr_xcursor_image *cursor_frame;
 	uint64_t cursor_gen;
 	bool cursor_shown;
+	/* The themed cursor's animation set: frame surfaces with their
+	 * millisecond delays, built once per (xcursor set, gen) and handed to
+	 * the render layer's clock, which steps the leaf's texture without a
+	 * declare per frame. */
+	struct cursor_anim_set cursor_anim;
 	/* Requested inspector visibility, committed panel width for input gating,
      * and the press latched for the next solve. Failed frames keep the
      * committed panel's hit area until a successful retry removes it. */
@@ -600,7 +626,8 @@ record_client_exit(const struct widget_node *n)
     struct declare_record *record = &recording->records[recording->records_len - 1];
     record->client_exit = true;
     record->exit_policy = n->transition;
-    if (n->transition.exit_state || n->transition.tag_exit)
+    if (n->transition.exit_state || n->transition.tag_exit
+            || n->transition.minimize_exit)
         hold_exit_owner(recording, n->client);
 }
 
@@ -651,6 +678,10 @@ enum {
 	Z_CLIENT_DESKTOP = -6,
 	Z_DRAWIN_BG = -4,
 	Z_LAYER_BOTTOM = -2,
+	/* A minimized client's slide: below the flow root, so the window tucks
+	 * under the bars and the tiled clients it passes, over the layers and
+	 * wallpaper underneath. */
+	Z_UNDER_FLOW = -1,
 	Z_CLIENT_BELOW = 10,
 	Z_CLIENT_NORMAL = 20,
 	/* A wibox placed by its geometry, neither a bar in flow nor ontop. */
@@ -1182,6 +1213,19 @@ transition_state(uint16_t state)
     return state < LENGTH(transition_states) ? transition_states[state] : NULL;
 }
 
+/* The mirror image of a state word for a tag switch that went to a
+ * lower-indexed tag: slides swap their direction, everything else stays. */
+static uint16_t
+transition_mirror(uint16_t state)
+{
+    uint16_t out = state & ~(uint16_t)WIDGET_TRANSITION_SLIDE;
+    if (state & WIDGET_TRANSITION_SLIDE_LEFT) out |= WIDGET_TRANSITION_SLIDE_RIGHT;
+    if (state & WIDGET_TRANSITION_SLIDE_RIGHT) out |= WIDGET_TRANSITION_SLIDE_LEFT;
+    if (state & WIDGET_TRANSITION_SLIDE_UP) out |= WIDGET_TRANSITION_SLIDE_DOWN;
+    if (state & WIDGET_TRANSITION_SLIDE_DOWN) out |= WIDGET_TRANSITION_SLIDE_UP;
+    return out;
+}
+
 static uint16_t
 transition_effects(transition_state_fn state)
 {
@@ -1330,6 +1374,11 @@ luaA_client_geometry_is_solved(lua_State *L)
 static void
 clients_settle(Monitor *m, struct declare_band *band)
 {
+    /* A transitioned box is paint, not a layout answer: writing it into
+     * the geometry a floating client declares from feeds the slide's
+     * target with its own position, standing it still mid-slide. The
+     * first idle frame publishes the settled box instead. */
+    if (clay_transitions_active()) return;
     for (size_t i = 0; i < band->records_len; i++) {
         const struct declare_record *r = &band->records[i];
         if (!r->client_readback) continue;
@@ -1361,6 +1410,91 @@ declare_unmanaged_client(Client *c)
 	e.custom.customData = (void *)(uintptr_t)handle;
 	e.userData = leaf_userdata(handle, 1.0f);
 	declare_leaf("SURFACE", handle, DECLARE_SRC_PROTOCOL, DECLARE_SRC_PROTOCOL, id, &e);
+}
+
+/* A departing client gets a ghost leaf at its surface's monitor-relative
+ * box; the exit policy's slide direction and duration decide where it lands
+ * and how fast it gets there. */
+static void
+pan_ghost_add(struct declare_band *band, Client *c, Monitor *m,
+	const struct widget_transition *policy, int16_t z)
+{
+	if (!c->surface_node)
+		return;
+	struct wlr_box origin = screen_origin();
+	struct pan_ghost ghost = {
+		.handle = node_handle(c->surface_node), .z = z,
+		.x0 = c->geometry.x - origin.x, .y0 = c->geometry.y - origin.y,
+		.x1 = c->geometry.x - origin.x, .y1 = c->geometry.y - origin.y,
+		.w = c->geometry.width, .h = c->geometry.height,
+		.start_us = now_us(), .dur_us = (int64_t)(policy->duration * 1e6),
+	};
+
+	if (policy->exit_state & WIDGET_TRANSITION_SLIDE_LEFT)
+		ghost.x1 = -ghost.w;
+	else if (policy->exit_state & WIDGET_TRANSITION_SLIDE_RIGHT)
+		ghost.x1 = m->m.width;
+	else if (policy->exit_state & WIDGET_TRANSITION_SLIDE_UP)
+		ghost.y1 = -ghost.h;
+	else
+		ghost.y1 = m->m.height;
+	/* A client departing twice inside one slide keeps the later run: two
+	 * ghosts would open the same leaf id in one frame. */
+	for (size_t i = 0; i < band->pan_ghosts_len; i++) {
+		if (band->pan_ghosts[i].handle != ghost.handle) continue;
+		band->pan_ghosts[i] = ghost;
+		return;
+	}
+	if (band->pan_ghosts_len == band->pan_ghosts_cap) {
+		band->pan_ghosts_cap = band->pan_ghosts_cap ? band->pan_ghosts_cap * 2 : 4;
+		p_realloc(&band->pan_ghosts, band->pan_ghosts_cap);
+	}
+	band->pan_ghosts[band->pan_ghosts_len++] = ghost;
+}
+
+/* The ghost leaves of departing clients, expired ones dropped: each sits at
+ * its eased point between the surface's last box and off screen, borrowing
+ * the client's scene tree for the duration. */
+static void
+declare_pan_ghosts(struct declare_band *band, Monitor *m)
+{
+	int64_t now = now_us();
+
+	for (size_t i = 0; i < band->pan_ghosts_len;) {
+		struct pan_ghost *ghost = &band->pan_ghosts[i];
+		Client *c = declare_handle_get(ghost->handle, NULL);
+		/* The ghost borrows the composite leaf's id (below), so it cannot
+		 * share a frame with the client's own declaration: back on this
+		 * output before the slide is done, the live leaf wins. */
+		bool live = c && client_has_surface(c)
+			&& (client_is_unmanaged(c) ? monitor_for_unmanaged(c) == m
+				: client_isvisible(c) && screen_hosted(c->screen, m));
+
+		if (!c || !client_has_surface(c) || live
+				|| ghost->dur_us <= 0 || now - ghost->start_us >= ghost->dur_us) {
+			band->pan_ghosts[i] = band->pan_ghosts[--band->pan_ghosts_len];
+			continue;
+		}
+		i++;
+		float t = (float)(now - ghost->start_us) / ghost->dur_us;
+		float ease = 1 - (1 - t) * (1 - t) * (1 - t);
+		int x = ghost->x0 + (int)((ghost->x1 - ghost->x0) * ease);
+		int y = ghost->y0 + (int)((ghost->y1 - ghost->y0) * ease);
+		/* The composite leaf's own id: the rnode survives the switch from
+		 * parent-attached float to ghost, so the sweep never releases the
+		 * borrowed tree out from under it. */
+		Clay_ElementId id = Clay__HashStringWithOffset(CLAY_STRING("SURFACE"),
+			(uint32_t)ghost->handle, 0);
+		Clay_ElementDeclaration s = leaf_at(ghost->z, x, y,
+			ghost->w, ghost->h);
+		s.floating.attachTo = CLAY_ATTACH_TO_ELEMENT_WITH_ID;
+		s.floating.parentId = screen_root_id().id;
+		s.floating.pointerCaptureMode = CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH;
+		s.custom.customData = (void *)(uintptr_t)ghost->handle;
+		s.userData = leaf_userdata(ghost->handle, 1.0f);
+		declare_leaf("GHOST", ghost->handle, DECLARE_SRC_PROTOCOL,
+			DECLARE_SRC_PROTOCOL, id, &s);
+	}
 }
 
 /* --- the converted widget tree (widget.h) ---
@@ -2776,6 +2910,8 @@ bars_settle(Monitor *m)
 {
 	size_t len = bars_len;
 
+	/* As in clients_settle: a transitioned box is not a layout answer. */
+	if (clay_transitions_active()) return;
 	bars_len = 0;
 	for (size_t i = 0; i < len; i++) {
 		drawin_t *d = bars[i].d;
@@ -2831,6 +2967,8 @@ nodes_settle(Monitor *m, struct declare_band *band)
 static void
 popups_settle(Monitor *m)
 {
+	/* As in clients_settle: a transitioned box is not a layout answer. */
+	if (clay_transitions_active()) return;
 	struct node *child, *next;
 	wl_list_for_each_safe(child, next, &active_screen->screen->node->children, link) {
 		if (child->owner_kind != DECLARE_KIND_DRAWIN) continue;
@@ -3407,12 +3545,13 @@ declare_cursor_magnify(double scale, double duration)
     cursor_mark();
 }
 
-/* The xcursor frame this output shows for the themed name, or NULL when the
- * theme has neither it nor "default". An animated cursor shows its first
- * frame: a frame per animation step would keep an idle output declaring
- * for as long as a busy cursor is up. */
-static const struct wlr_xcursor_image *
-cursor_xcursor_frame(Monitor *m, float multiplier)
+/* The xcursor this output shows for the themed name, or NULL when the
+ * theme has neither it nor "default". The leaf keeps the first frame and
+ * the animation steps on the render side: a frame per step would keep an
+ * idle output declaring for as long as a busy cursor is up, so a timer
+ * swaps the realized texture instead (render_cursor_anim). */
+static struct wlr_xcursor *
+cursor_xcursor(Monitor *m, float multiplier)
 {
 	float scale = m->wlr_output->scale * multiplier;
 	struct wlr_xcursor *xc;
@@ -3421,28 +3560,15 @@ cursor_xcursor_frame(Monitor *m, float multiplier)
 	xc = wlr_xcursor_manager_get_xcursor(cursor_mgr, cursor_image.name, scale);
 	if (!xc)
 		xc = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default", scale);
-	return xc && xc->image_count ? xc->images[0] : NULL;
+	return xc && xc->image_count ? xc : NULL;
 }
 
-/* A copy of an xcursor frame's pixels: ARGB32 premultiplied in both. */
-static cairo_surface_t *
-cursor_frame_surface(const struct wlr_xcursor_image *frame)
+/* A themed cursor not on this output, or one replaced by a client's own
+ * surface, stops this output's clock. */
+static void
+cursor_anim_off(struct declare_output *dout)
 {
-	cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
-		frame->width, frame->height);
-	int stride = cairo_image_surface_get_stride(s);
-	unsigned char *dst = cairo_image_surface_get_data(s);
-
-	if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS || !dst) {
-		cairo_surface_destroy(s);
-		return NULL;
-	}
-	cairo_surface_flush(s);
-	for (uint32_t y = 0; y < frame->height; y++)
-		memcpy(dst + y * stride, frame->buffer + (size_t)y * frame->width * 4,
-			(size_t)frame->width * 4);
-	cairo_surface_mark_dirty(s);
-	return s;
+	render_cursor_anim(dout->band.render, NULL, 0, NULL, NULL, 0, 0, NULL);
 }
 
 static void
@@ -3453,8 +3579,11 @@ declare_cursor(Monitor *m)
 	uint64_t handle;
 	Clay_ElementDeclaration s;
 
-	if (xytomon(cursor->x, cursor->y) != m)
+	dout->cursor_shown = false;
+	if (xytomon(cursor->x, cursor->y) != m) {
+		cursor_anim_off(dout);
 		return;
+	}
 	x -= m->m.x;
 	y -= m->m.y;
 	if (cursor_image.surface) {
@@ -3463,8 +3592,10 @@ declare_cursor(Monitor *m)
 
 		cursor_image.declared_w = w;
 		cursor_image.declared_h = h;
-		if (w < 1 || h < 1)
+		if (w < 1 || h < 1) {
+			cursor_anim_off(dout);
 			return;
+		}
 		handle = node_handle(cursor_surface_node);
 		s = leaf_at(layer_band[cursor_surface_node->layer], x - cursor_image.hotspot_x,
 			y - cursor_image.hotspot_y, w, h);
@@ -3473,40 +3604,57 @@ declare_cursor(Monitor *m)
 		declare_leaf("cursor", handle, DECLARE_SRC_PROTOCOL, DECLARE_SRC_PROTOCOL,
 			Clay__HashStringWithOffset(CLAY_STRING("cursor"),
 			(uint32_t)handle, 0), &s);
+		cursor_anim_off(dout);
 	} else if (cursor_image.name) {
-		const struct wlr_xcursor_image *normal = cursor_xcursor_frame(m, 1);
-        double magnification = declare_cursor_magnification();
-        const struct wlr_xcursor_image *frame = magnification > 1
-            ? cursor_xcursor_frame(m, 4) : normal;
-        if (!frame) frame = normal;
-        float scale = m->wlr_output->scale / magnification;
-        if (cursor_scale_duration > 0)
-            declare_output_mark_dirty(dout);
+		struct wlr_xcursor *normal = cursor_xcursor(m, 1);
+		double magnification = declare_cursor_magnification();
+		struct wlr_xcursor *xc = magnification > 1
+			? cursor_xcursor(m, 4) : normal;
+		if (!xc) xc = normal;
+		float scale = m->wlr_output->scale / magnification;
+		if (cursor_scale_duration > 0)
+			declare_output_mark_dirty(dout);
 
-		if (!frame || !normal)
+		if (!xc || !normal) {
+			cursor_anim_off(dout);
 			return;
+		}
+		const struct wlr_xcursor_image *frame = xc->images[0];
+		const struct wlr_xcursor_image *size_frame = normal->images[0];
 		if (dout->cursor_frame != frame || dout->cursor_gen != cursor_image.gen) {
 			image_entry_set(&dout->cursor, cursor_frame_surface(frame));
 			dout->cursor_frame = frame;
 			dout->cursor_gen = cursor_image.gen;
 		}
-		if (!dout->cursor.native)
+		if (!dout->cursor.native) {
+			cursor_anim_off(dout);
 			return;
+		}
 		handle = node_handle(cursor_theme_node);
-        int width = (int)round(normal->width / scale);
-        int height = (int)round(normal->height / scale);
-        /* Theme sizes may use different artwork and hotspot proportions.
-         * Anchor the image actually displayed at its own scaled hotspot. */
-        int hx = (int)round((double)frame->hotspot_x * width / frame->width);
-        int hy = (int)round((double)frame->hotspot_y * height / frame->height);
-        s = leaf_at(layer_band[cursor_theme_node->layer], x - hx, y - hy, width, height);
+		int width = (int)round(size_frame->width / scale);
+		int height = (int)round(size_frame->height / scale);
+		/* Theme sizes may use different artwork and hotspot proportions.
+		 * Anchor the image actually displayed at its own scaled hotspot. */
+		int hx = (int)round((double)frame->hotspot_x * width / frame->width);
+		int hy = (int)round((double)frame->hotspot_y * height / frame->height);
+		s = leaf_at(layer_band[cursor_theme_node->layer], x - hx, y - hy, width, height);
 		s.image.imageData = &dout->cursor;
 		s.userData = leaf_userdata(handle, 1.0f);
+		Clay_ElementId element = Clay__HashStringWithOffset(
+			CLAY_STRING("cursor"), (uint32_t)handle, 0);
 		declare_leaf("cursor", handle, DECLARE_SRC_THEME, DECLARE_SRC_THEME,
-			Clay__HashStringWithOffset(CLAY_STRING("cursor"),
-			(uint32_t)handle, 0), &s);
-	} else
+			element, &s);
+		cursor_anim_build(&dout->cursor_anim, xc, cursor_image.gen);
+		render_cursor_anim(dout->band.render, dout->wlr_output,
+			(uint64_t)CLAY_RENDER_COMMAND_TYPE_IMAGE << 32 | element.id,
+			dout->cursor_anim.frames, dout->cursor_anim.delays,
+			dout->cursor_anim.len,
+			(uint64_t)(uintptr_t)xc ^ cursor_image.gen,
+			some_get_event_loop());
+	} else {
+		cursor_anim_off(dout);
 		return;
+	}
 	dout->cursor_shown = true;
 }
 
@@ -3763,6 +3911,7 @@ declare_scene(Monitor *m)
 	if (!screens_prepare(m) || !clips_prepare(m)) return;
 	seat_nodes_place(m);
 	declare_walk(m, &m->declare->tree->root, NULL);
+	declare_pan_ghosts(&m->declare->band, m);
 }
 
 /* The boxes of one subtree, in the preorder the tree table uses, rounded
@@ -4279,6 +4428,7 @@ declare_band_wipe(struct declare_band *band)
     free(band->command_handles);
     release_exit_owners(band, NULL, 0);
     free(band->exit_owners);
+    free(band->pan_ghosts);
     free(band->entrances);
     free(band->transition_baselines);
 	render_destroy(band->render, &client_hooks);
@@ -4350,6 +4500,7 @@ declare_output_destroy(struct declare_output *dout)
 		dout->inspecting = false;
 		inspector_resync();
 	}
+	cursor_anim_off(dout);
 	declare_band_wipe(&dout->band);
 	node_destroy(dout->lock_node);
 	/* Objects can survive output removal, including hidden drawins. */
@@ -4359,6 +4510,7 @@ declare_output_destroy(struct declare_output *dout)
 	node_tree_destroy(dout->tree);
 	image_entry_set(&dout->wallpaper, NULL);
 	image_entry_set(&dout->cursor, NULL);
+	cursor_anim_free(&dout->cursor_anim);
 	free(dout);
 }
 
@@ -4459,6 +4611,12 @@ declare_mark_all_dirty(void)
 	wl_list_for_each(m, &mons, link)
 		if (m->declare)
 			declare_output_mark_dirty(m->declare);
+}
+
+void
+declare_tag_pan(struct declare_output *dout, int direction)
+{
+	dout->band.tag_pan = direction < 0 ? -1 : direction > 0;
 }
 
 struct native_pass {
@@ -4640,7 +4798,11 @@ declare_output_frame(struct declare_output *dout, Monitor *m)
 	Clay_UpdateScrollContainers(false,
 		(Clay_Vector2) { dout->scroll_x, dout->scroll_y }, dt);
 	dout->scroll_x = dout->scroll_y = 0;
-    /* Select the authored departure policy before Clay copies an omitted client subtree. */
+    /* Select the authored departure policy before Clay copies an omitted client subtree.
+     * The pan is this frame's switch alone: held over, it would mirror an
+     * unrelated exit that happens to leave with a surface. */
+    int pan = band->tag_pan;
+    band->tag_pan = 0;
     for (size_t i = 0; i < old_len; i++) {
         struct declare_record *record = &old_records[i];
         if (!record->client_exit) continue;
@@ -4651,10 +4813,31 @@ declare_output_frame(struct declare_output *dout, Monitor *m)
         }
         struct widget_transition policy = record->exit_policy;
         bool tagged = c && client_has_surface(c);
-        if (tagged) policy.exit_state = policy.tag_exit;
-        policy.duration = tagged ? policy.tag_duration : policy.exit_duration;
+        bool minimizing = false;
+        if (tagged) {
+            /* A minimize is not a tag switch: an authored minimize exit wins,
+             * else it rides the tag word like a hidden client. */
+            minimizing = c->minimized && policy.minimize_exit;
+            policy.exit_state = minimizing ? policy.minimize_exit : policy.tag_exit;
+            policy.duration = minimizing ? policy.minimize_duration : policy.tag_duration;
+            if (!minimizing && pan < 0)
+                policy.exit_state = transition_mirror(policy.exit_state);
+        }
+        if (!tagged) policy.duration = policy.exit_duration;
         policy.properties |= widget_transition_properties(policy.exit_state);
-        clay_exit_transition((Clay_ElementId){.id = record->id}, transition_config(&policy));
+        bool slides = policy.exit_state & WIDGET_TRANSITION_SLIDE;
+        /* A minimize's slide is the ghost alone, run under the flow so the
+         * window tucks under the bar: the kept clone would only paint its
+         * chrome over it. */
+        clay_exit_transition((Clay_ElementId){.id = record->id},
+            minimizing && slides ? (Clay_TransitionElementConfig){0}
+                : transition_config(&policy));
+        /* The surface leaf floats under the client's element, so Clay drops
+         * it when the frame exits instead of cloning it: the pixels ride a
+         * ghost leaf stepped off screen for the slide's duration. */
+        if (tagged && slides)
+            pan_ghost_add(band, c, m, &policy,
+                minimizing ? Z_UNDER_FLOW : client_z(c));
     }
     band->previous_records = old_records;
     band->previous_records_len = old_len;
@@ -4850,10 +5033,12 @@ declare_output_frame(struct declare_output *dout, Monitor *m)
 	in_pass = false;
 	/* A transition that has not settled needs the next frame to advance
 	 * it, and one more to settle on; when every record is idle the output
-	 * stays clean. */
+	 * stays clean. Ghost leaves step themselves, not through a transition:
+	 * alive ones need frames as badly, and an output that stops here can
+	 * never give them the frame they expire on. */
 	Clay_SetCurrentContext(band->clay);
 	bool transitioning = clay_transitions_active();
-	if (transitioning || band->transitioning)
+	if (transitioning || band->transitioning || band->pan_ghosts_len)
 		declare_output_mark_dirty(dout);
 	band->transitioning = transitioning;
 	if (insp_closed)
