@@ -79,6 +79,13 @@ cleanupmon(struct wl_listener *listener, void *data)
 	wlr_log(WLR_ERROR, "[HOTPLUG] cleanupmon: %s remaining_mons=%d",
 		m->wlr_output->name, wl_list_length(&mons) - 1);
 
+	/* Block updatemons() for the whole teardown. The Lua removal work below
+	 * can reach updatemons() (output setters call it directly, and any output
+	 * commit gets there via layout::change), and it has no guard for a monitor
+	 * mid-teardown. The pending replay at the end runs it once, after `m` is
+	 * gone. */
+	in_updatemons = 1;
+
 	/* Find and remove screen BEFORE destroying monitor data (AwesomeWM pattern)
 	 * This emits instance-level "removed" signal and relocates clients.
 	 * Also emit viewports and primary_changed signals as needed. */
@@ -132,21 +139,16 @@ cleanupmon(struct wl_listener *listener, void *data)
 	if (m->lock_surface)
 		destroylocksurface(&m->destroy_lock_surface, NULL);
 	m->wlr_output->data = NULL;
-	/* Block updatemons() during output cleanup. wlr_output_layout_remove
-	 * emits layout::change which triggers updatemons(). If updatemons runs,
-	 * it does arrange/focus work that can indirectly add commit listeners
-	 * (e.g. presentation_time, gamma) to the output being destroyed, causing
-	 * wlr_output_finish() assertion failure. */
-	in_updatemons = 1;
 	window_surface_sweep(m, true);
 	wlr_damage_ring_finish(&m->damage);
 	wlr_output_layout_remove(output_layout, m->wlr_output);
-	in_updatemons = 0;
 
 	closemon(m);
 	monitor_make_current();
 	declare_output_destroy(m->declare);
 	free(m);
+
+	in_updatemons = 0;
 
 	if (updatemons_pending) {
 		updatemons_pending = 0;
@@ -475,6 +477,12 @@ apply_or_test:
 
 	/* Force monitor refresh after output config change */
 	updatemons(NULL, NULL);
+
+	/* Re-dirty every output so each one schedules a fresh frame after a
+	 * reconfig: a cancelled or superseded apply can otherwise leave an
+	 * enabled output presenting its last buffer forever. */
+	if (!test)
+		declare_mark_all_dirty();
 }
 
 void
@@ -504,6 +512,7 @@ powermgrsetmode(struct wl_listener *listener, void *data)
 	wlr_log(WLR_ERROR, "[HOTPLUG] powermgrsetmode: %s mode=%d asleep=%d",
 		m->wlr_output->name, event->mode, m->asleep);
 	updatemons(NULL, NULL);
+	declare_mark_all_dirty();
 }
 
 static void sample_surfaces(Monitor *m)
@@ -647,6 +656,38 @@ requestmonstate(struct wl_listener *listener, void *data)
 	}
 
 	updatemons(NULL, NULL);
+}
+
+/* Warp the cursor to the centre of the primary screen's monitor.
+ * some_set_cursor_position() also moves selmon along with the warp. */
+static void
+centre_cursor_on_primary(void)
+{
+	screen_t *s;
+	Monitor *m;
+
+	if (!globalconf_L
+			|| !(s = luaA_screen_get_primary_screen(globalconf_L))
+			|| !(m = s->monitor))
+		return;
+	some_set_cursor_position(
+			m->m.x + m->m.width / 2.0,
+			m->m.y + m->m.height / 2.0, 0);
+}
+
+/* Park the cursor at the centre of the primary screen and open the login
+ * settle window: while startup_centre_pending holds, updatemons() re-asserts
+ * the position on every layout change. Output-manager clients (kanshi)
+ * apply their profile moments after startup and can otherwise strand the
+ * pointer on whatever output its coordinates land in. The window closes on
+ * the first real pointer motion or once the deadline passes. */
+void
+monitor_arm_startup_centre(void)
+{
+	clock_gettime(CLOCK_MONOTONIC, &globalconf.startup_centre_deadline);
+	globalconf.startup_centre_deadline.tv_sec += 10;
+	globalconf.startup_centre_pending = true;
+	centre_cursor_on_primary();
 }
 
 void
@@ -873,6 +914,28 @@ updatemons(struct wl_listener *listener, void *data)
 	 * wl_pointer.motion event for the clients. */
 	wlr_cursor_move(cursor, NULL, 0, 0);
 	declare_cursor_changed();
+
+	/* While the login settle window is open, re-assert the startup
+	 * position before reading the cursor's output below. */
+	if (globalconf.startup_centre_pending) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec < globalconf.startup_centre_deadline.tv_sec)
+			centre_cursor_on_primary();
+		else
+			globalconf.startup_centre_pending = false;
+	}
+
+	/* A layout change can leave the re-clamped cursor over a different
+	 * output with no motion event to notice (kanshi applying a profile at
+	 * login moves outputs under the parked cursor). Keep selmon on the
+	 * cursor's output or layer-shell clients without an explicit output
+	 * (rofi) open on the stale monitor. */
+	{
+		Monitor *mon = xytomon(cursor->x, cursor->y);
+		if (mon)
+			selmon = mon;
+	}
 
 	in_updatemons = 0;
 	wlr_output_manager_v1_set_configuration(output_mgr, config);
